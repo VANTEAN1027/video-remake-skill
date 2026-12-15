@@ -226,6 +226,16 @@ def plain(plan):
         if "source" in seg:
             desc += "  ·  原片 " + "–".join(map(seconds, seg["source"])) + " 秒"
         parts.extend(["", desc])
+        if i > 0 and not seg.get("discontinuous"):
+            prev_letter = chr(65 + i - 1)
+            prev_last = plan["segments"][i - 1]["frames"][-1][3]
+            first_name = seg["frames"][0][3]
+            if seg.get("join") or seg.get("boundary") == "continuous":
+                parts.append(
+                    f"段间衔接：同镜连续（已共享 {prev_last}={first_name}；建议先出 {prev_letter} 段成片，用其真尾帧替换 {first_name} 或用 Flow Extend / Seedance 延长串行生成零接缝）"
+                )
+            elif seg.get("boundary") == "cut":
+                parts.append(f"段间衔接：硬切/转场（{first_name} 为新镜首帧，可与 {prev_letter} 段并发生成）")
         parts.append("   ".join(f"{name}  {sec}s {label}" for sec, label, _, name in seg["frames"]))
         if seg.get("exception"):
             parts.append(seg["exception"])
@@ -265,8 +275,17 @@ def prepare(plan, base):
     prev_end_gap = 0.0
     for i, seg in enumerate(plan["segments"]):
         letter = chr(65 + i)
+        boundary = seg.get("boundary")
+        if boundary is not None:
+            check(isinstance(boundary, str) and boundary in {"cut", "continuous"}, letter + " boundary 仅支持 'cut' 或 'continuous'")
+            check(i > 0, letter + " 首段无需声明 boundary")
         if seg.get("join"):
             check(i > 0, letter + " 首段不能声明 join 共用上段尾图")
+            check(boundary != "cut", letter + " 不能同时声明 boundary='cut' 与 join=true")
+            boundary = "continuous"
+        if boundary == "continuous":
+            seg["join"] = True
+            seg["boundary"] = "continuous"
         if "events" in seg:
             timed(seg, letter, plan)
         dur = float(seg["duration"])
@@ -300,7 +319,7 @@ def prepare(plan, base):
             if n == 1 and seg.get("join"):
                 check(t == 0, name + " 共用边界帧须在本段起点")
                 check(sha == last_sha, name + " 声明连续共帧，但与上段尾图不同")
-                check(prev_end_gap <= 0.15, name + " 声明连续共帧，但上段尾图未落在上段末尾附近")
+                check(prev_end_gap <= 0.10, name + " 声明连续共帧，但上段尾图须紧贴上段末尾（≤0.10s）")
             last_sha = sha
             hashes.add(sha)
             tags.append("@" + name)
@@ -368,7 +387,17 @@ UNIQUE_ITEM_RE = re.compile(
     r"\bsame single\b|\bone single\b|\bonly one\b|\bexact same\b|\bsole item\b|\bsame product\b|\bsame set\b|\bsame bundle\b|\bsame suite\b|\bsame bottle\b|\bsame pouch\b|\bsame item\b|\bexact one\b)",
     re.I,
 )
+SEAM_CONT_RE = re.compile(
+    r"(?:延续上段|接续上段|承接上段|延续前段|承接前段|延续前一|接续前一|无缝衔接上段|"
+    r"\bcontinu(?:e|ing)\s+(?:the\s+)?(?:previous|last|close|prior)\b|\bcontinuing\s+from\b|\bpicks?\s+up\s+from\b)",
+    re.I,
+)
 QUOTE_RE = re.compile(r"[“「\"]([^”」\"]{6,})[”」\"]")
+
+
+def _opening_window(txt):
+    m = STAMP_RAW.search(txt)
+    return txt[: (m.end() + 180) if m else 400]
 
 
 def _norm_speech(text):
@@ -450,7 +479,20 @@ def lint_plan(plan):
             issues.append(("TIP", f"{letter}段", "涉及物品递接但未写明谁先松手撤离（建议补写松手撤出防多手穿模）"))
         # 5) 6+ frame single-product uniqueness reminder
         if len(seg["frames"]) >= 6 and not UNIQUE_ITEM_RE.search(merged):
-            issues.append(("TIP", f"{letter}段", "本段含 6+ 张关键帧，建议声明「各图均为同一件产品不同时刻，全程仅唯一一件」防模型复制多余商品"))
+            issues.append(("TIP", f"{letter}段", "本段含 6+ 张关键帧，建议声明「各图均为同一件/同一套产品不同时刻，全程唯一」防模型复制多余商品"))
+        # 6) Multi-segment boundary & seam continuity guard
+        if i > 0 and not seg.get("discontinuous"):
+            btype = seg.get("boundary") or ("continuous" if seg.get("join") else None)
+            if not btype:
+                issues.append(("TIP", f"{letter}段", "多段工程请显式标注 boundary（'cut' 硬切/转场，或 'continuous' 同镜连续共帧），防段间断档"))
+            if btype != "continuous":
+                openings = " ".join(_opening_window(seg[p][0]) for p in platforms)
+                if SEAM_CONT_RE.search(openings):
+                    issues.append((
+                        "WARN",
+                        f"{letter}段",
+                        "未启用连续共帧（boundary='continuous'）但段首出现延续上段画面措辞，请改切到真实硬切帧，或改为连续共帧防断档",
+                    ))
 
     # Cross-segment dialogue duplication gate
     seen_pairs = set()

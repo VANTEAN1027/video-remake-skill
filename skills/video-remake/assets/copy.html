@@ -51,7 +51,7 @@ function render(){
  if(seed&&num){raw=raw.replace(/^以[A-Z]\d{2}至[A-Z]\d{2}的顺序作为关键帧/,'以图片1至图片'+fs.length+'的顺序作为关键帧').replace(/^Using [A-Z]\d{2} through [A-Z]\d{2} in order as keyframes/,'Using Image 1 through Image '+fs.length+' in order as keyframes')}
  for(let bit of raw.split(/(@[A-Z]\d{2})/g)){
  if(bit.startsWith('@')){let t=document.createElement('span');t.className='ref';t.textContent=tag(Number(bit.slice(2))-1,isEn);node.append(t)}else node.append(document.createTextNode(bit))}});
- el('notice').textContent=[seg.join?'本段沿用上段尾图，动作继续。':'',seg.exception,seg.note,plan.note,'时间为动作目标，生成后需核对。'].filter(Boolean).join(' ');
+ el('notice').textContent=[seg.join||seg.boundary==='continuous'?'段间衔接：同镜连续（已共享上段尾图，建议先出上段成片并用真尾帧替换本段首图串行生成）。':seg.boundary==='cut'?'段间衔接：硬切/转场（本段为新镜首帧，可与上段并发生成）。':'',seg.exception,seg.note,plan.note,'时间为动作目标，生成后需核对。'].filter(Boolean).join(' ');
 }
 for(let [id,target] of [['maincopy','maintext'],['altcopy','alttext']]){
  let b=el(id),label=b.textContent;
