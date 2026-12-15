@@ -46,6 +46,14 @@ HEADER_DURATION = re.compile(
     r"|(?:capture|create|generate)\s+an?)\s*(?P<duration>\d+\.\d{2,})\s*(?:秒|s\b)", re.I,
 )
 EVENT_PREFIX = re.compile(r"(?:\bat|在|到|至|第)\s*$", re.I)
+VOICE_CUE_SENT = re.compile(
+    r"(?:画外音|口播|旁白|配音|台词|人声时间|\bvoiceover\b|\bvoice\s*cues?\b|\bspoken\s*(?:lines?|cues?)\b|\bnarration\b|\bdialogue\s*(?:cues?|timing)\b)",
+    re.I,
+)
+VOICE_RANGE_RE = re.compile(
+    r"(?<![\d.])(\d+\.\d{2,})\s*(?:s\b|秒)?\s*(?:[-–—~]|到|至)\s*(\d+\.\d{2,})\s*(?:s\b|秒)",
+    re.I,
+)
 TAG = re.compile(r"@[A-Z]\d{2}(?!\d)")
 EXT = {".png", ".jpg", ".jpeg", ".webp"}
 
@@ -86,16 +94,59 @@ def extract_timestamps(txt):
     return out
 
 
+def extract_voice_timestamps(txt):
+    """Extract ordered voiceover cue timestamps from a trailing voiceover block."""
+    out = []
+    covered = []
+    for m in VOICE_RANGE_RE.finditer(txt):
+        out.append((m.start(), float(m.group(1))))
+        out.append((m.start(2), float(m.group(2))))
+        covered.append((m.start(), m.end()))
+    for m, val in extract_timestamps(txt):
+        if any(a <= m.start() and m.end() <= b for a, b in covered):
+            continue
+        out.append((m.start(), val))
+    out.sort(key=lambda item: item[0])
+    return [val for _, val in out]
+
+
+def split_voice_tail(txt):
+    """Split off a trailing voiceover schedule block placed after all @ image tags."""
+    last_tag_end = 0
+    for m in TAG.finditer(txt):
+        last_tag_end = m.end()
+    tail = txt[last_tag_end:]
+    for m in VOICE_CUE_SENT.finditer(tail):
+        split_pos = last_tag_end + m.start()
+        candidate = txt[split_pos:]
+        before_stamps = extract_timestamps(txt[:split_pos])
+        if not before_stamps:
+            continue
+        if VOICE_RANGE_RE.search(candidate):
+            return txt[:split_pos], candidate
+        cand_stamps = extract_timestamps(candidate)
+        if cand_stamps and cand_stamps[0][1] + 1e-4 < before_stamps[-1][1]:
+            return txt[:split_pos], candidate
+    return txt, ""
+
+
 def validate_text(txt, tags, times, end, where):
     check(nonempty(txt) and "\n" not in txt and "\r" not in txt, where + " 需要单段文字")
     check(TAG.findall(txt) == tags and txt.count("@") == len(tags), where + " 图片引用漏写、重复或乱序")
-    stamps = extract_timestamps(txt)
+    visual_txt, voice_txt = split_voice_tail(txt)
+    stamps = extract_timestamps(visual_txt)
     clock = [val for _, val in stamps]
     check(clock == sorted(clock) and clock and clock[-1] <= end + 1e-4, where + " 时码错误")
-    for m, t in zip(TAG.finditer(txt), times):
+    for m, t in zip(TAG.finditer(visual_txt), times):
         prior = [val for sm, val in stamps if sm.end() <= m.start()]
         check(prior and abs(prior[-1] - t) < 1e-4, where + " 请在对应引用之前写时码 " + m[0])
-    return clock
+    voice_clock = extract_voice_timestamps(voice_txt) if voice_txt else []
+    if voice_clock:
+        check(
+            voice_clock == sorted(voice_clock) and voice_clock[0] >= -1e-4 and voice_clock[-1] <= end + 1e-4,
+            where + " 口播时码错误",
+        )
+    return clock + voice_clock
 
 
 def seconds(d):
@@ -313,8 +364,8 @@ SIDE_LOCK_RE = re.compile(r"(?:左手|右手|左腿|右腿|\bleft hand\b|\bright
 HANDOVER_RE = re.compile(r"(?:递给|交给|接过|转交|\bhands? (?:it |the \w+ )?over\b|\bpasses? (?:it |the \w+ )?to\b)", re.I)
 RELEASE_LOCK_RE = re.compile(r"(?:松手|松开|撤离|撤出|不再触碰|\breleases?\b|\blets? go\b|\bwithdraws?\b)", re.I)
 UNIQUE_ITEM_RE = re.compile(
-    r"(?:同一件|同一支|同一瓶|同一个|同一款|唯一一件|唯一|仅一件|仅此一件|全程只有一|同一条|"
-    r"\bsame single\b|\bone single\b|\bonly one\b|\bexact same\b|\bsole item\b|\bsame product\b|\bsame bottle\b|\bsame pouch\b|\bsame item\b|\bexact one\b)",
+    r"(?:同一件|同一套|同一组|全套|整套|同一支|同一瓶|同一个|同一款|唯一一件|唯一|仅一件|仅此一件|全程只有一|同一条|"
+    r"\bsame single\b|\bone single\b|\bonly one\b|\bexact same\b|\bsole item\b|\bsame product\b|\bsame set\b|\bsame bundle\b|\bsame suite\b|\bsame bottle\b|\bsame pouch\b|\bsame item\b|\bexact one\b)",
     re.I,
 )
 QUOTE_RE = re.compile(r"[“「\"]([^”」\"]{6,})[”」\"]")
