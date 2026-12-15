@@ -89,6 +89,36 @@ python "<SKILL_DIR>/scripts/probe_video.py" compare "原片.mp4" "复刻A段.mp4
 - `extract` 输出的 `extracted.json` 会记录每张 PNG 的实际解码 `pts` 与 `frame_index`，以此实测值回填事件表，切勿手动凑整。
 - **零降质省 Token 纪律**：每条新视频优先用 `prep` 一轮拿到全套实测数据；多帧核验先看高清拼图再对高风险/疑点单帧直读无损 PNG；一条视频建议独立新会话处理，同款爆款换多套人设/场景时直接复用 `storyboard.json`。
 
+### Codex 五条降耗纪律
+
+1. 视频理解、ASR、放大条、批量改图在异步完成后一次收取结果。禁止 1 秒试探、空查目录与文件大小、抢读未完成状态。等待期间可写已确定的时间表、`plan.json` 与拆解报告。
+2. 对话已附技能正文时免重复整读。三份参考各按缺口读一次，脚本用法查本页或 `--help`，真实报错仅查相关位置附近约 30 行。禁止整读脚本或回读整份 `提示词.txt`。打包默认执行 `--strict-lint`，只检查异常行。
+3. 优先用总览、最多两张放大条、抽帧拼图和一张左右对照板。先单看一张基准，改图用本地 `referenced_image_paths`，按宿主要求预览，禁止提前装入整组大图。单次 `view_image` 至多两张全幅，通常只对 1–3 帧追加局部或原图。已有本地片源及联系表时禁止再切十个短窗口。
+4. 原片商品贴回与恢复分辨率使用下方 `protect-blend`，不现场开发临时合成脚本，只重跑改动帧。
+5. 有口播或特殊要求用 `prep "原片.mp4" --product "<产品>" --asr` 一次前置自检。保留 `cut_candidates`，`secondary_peaks` 从主切镜间隔外按分数降序补充最多 8 个相隔至少 `--min-cut-gap` 的帧差候选，峰值须结合画面判断。终端仅展示句级稿与路径，完整逐词时间见 `transcript.json`，句稿见 `transcript.txt`。若 ASR 失败，检查 `prep.json` 的 `asr.ok` 和错误，保留总览与探测结果，可单独运行 `asr "原片.mp4" --out "<工程>/_work/prep"`。
+
+### 原片保护区合成与复核
+
+在工程根目录运行，输出放到 `_work`，确认通过后让 `plan.json` 引用合成结果。命令写法兼容 PowerShell 5.1。
+
+```powershell
+python "<SKILL_DIR>/scripts/probe_video.py" protect-blend --orig-dir _work/frames_A --edit-dir _work/edited_A --out-dir _work/protected_A --bottom-rows 570 --zones _work/zones.json --feather 12
+python "<SKILL_DIR>/scripts/probe_video.py" protect-blend --orig _work/frames_A/A03.png --edit _work/edited_A/A03.png --out _work/protected_A/A03.png --bottom-ratio 0.30 --zones _work/zones.json
+```
+
+`zones.json` 用原帧文件名去扩展名作为键。下例坐标仅示范格式，实用时按原片和改图共同确认，避免把旧人物、原片文字贴回。
+
+```json
+{
+  "A03": {"units":"pixels","rects":[[655,995,716,1048]],"polygons":[[[40,1200],[170,1120],[180,1220]]]},
+  "A04": {"units":"normalized","rects":[[0.10,0.72,0.32,0.85]]}
+}
+```
+
+- 同名匹配以改图目录为准，可仅放待返工图。每张必须有非空保护区。底部行数和比例二选一，可与区域取并集，也可只传区域。比例按原高乘积取最近整数，至少一行。
+- 原图左上为原点，矩形右下边不含，多边形边界包含。默认 `auto` 对每个图形独立判断，全部数值在 0–1 时按归一化坐标，否则按像素。像素值恰好全为 0 或 1 时显式指定 `pixels`。
+- 先以 LANCZOS 等比缩放并居中裁边。输出原分辨率 RGB PNG，禁止覆盖输入。保护区外默认约 12 像素羽化，传 0 为硬边。回执为 JSON 数组，逐张检查 `ok`、三组尺寸、核心区 `core_exact_pct` 和整图 `whole_exact_pct`。核心区解码后 RGB 须 100% 相同。整图比例只描述像素匹配，不能证明商品边缘无重影。遇到失败返回非零，逐张检查错误，验收仍须看图。
+
 ## 一·5、按需缓存：轻量 `storyboard.json`（默认不写，仅复用/多版本测试时生成）
 
 **默认一次性复刻任务不落盘 `storyboard.json`**（节省输出 Token）。仅当用户在对话中明确说明要**重复复用同一拆解、做多套人物/场景版本、或做前 3 秒换头测试**时，才在 `<工程目录>/_work/` 保存一份精简 `storyboard.json`（键名带 `~` 表示推断，不带 `~` 表示实测可见），避免后续重复拆片：

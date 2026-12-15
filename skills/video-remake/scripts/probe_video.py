@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import wave
 import sys
 from pathlib import Path
 
@@ -238,7 +240,7 @@ def extract_audio_wav(video_path, out_wav):
     if not ff:
         return False
     out_wav.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [ff, "-y", "-v", "error", "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", str(out_wav)]
+    cmd = [ff, "-y", "-v", "error", "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", str(out_wav)]
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     return res.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 44
 
@@ -320,6 +322,18 @@ def run_survey_core(video_path, out_dir, fps_opt=None, max_tiles=36, cols=6, til
                 last_cut_t = t
 
     cut_times = [c["pts"] for c in cuts]
+    # Keep the original hard cuts. Fill only unoccupied time windows with softer peaks.
+    secondary = []
+    occupied = cut_times.copy()
+    cut_indices = {c["frame_index"] for c in cuts}
+    for idx, t, score, _, _ in sorted(diffs, key=lambda d: -d[2]):
+        pts = round(t, 4)
+        if idx in cut_indices or score <= 0 or any(abs(pts - x) + 1e-9 < min_cut_gap for x in occupied):
+            continue
+        secondary.append({"frame_index": idx, "pts": pts, "score": round(score, 4)})
+        occupied.append(pts)
+        if len(secondary) == 8:
+            break
     rendered_tiles = []
     for idx, t, img in tiles:
         near_cut = any(0.0 <= (t - ct) <= step_sec for ct in cut_times)
@@ -340,6 +354,7 @@ def run_survey_core(video_path, out_dir, fps_opt=None, max_tiles=36, cols=6, til
         "overview_image": str(overview_path.resolve()),
         "overview_tiles": len(rendered_tiles),
         "cut_candidates": cuts,
+        "secondary_peaks": secondary,
         "audio_wav": audio_wav,
     }
     (out_dir / "survey.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -458,18 +473,9 @@ def cmd_prep(args):
                 compute_type=args.compute_type,
                 existing_wav=Path(result["audio_wav"]),
             )
-            result["asr"] = {
-                "ok": asr_payload.get("ok", True),
-                "language": asr_payload.get("language"),
-                "transcript_txt": str((out_dir / "transcript.txt").resolve()) if asr_payload.get("ok", True) else None,
-                "lines": [
-                    f"[{s['start']:06.2f}s->{s['end']:06.2f}s] {s['text']}"
-                    for s in asr_payload.get("segments", [])
-                ],
-                "error": asr_payload.get("error"),
-            }
+            result["asr"] = _asr_summary(asr_payload, out_dir)
     (out_dir / "prep.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
 
 
 def cmd_zoom(args):
@@ -606,22 +612,63 @@ def cmd_extract(args):
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
+def _load_wav_float32_16k(wav_path):
+    """Read mono PCM directly. Passing a path to Whisper invokes its PyAV decoder."""
+    import numpy as np
+
+    with wave.open(str(wav_path), "rb") as wav:
+        if (wav.getnchannels(), wav.getframerate(), wav.getsampwidth(), wav.getcomptype()) != (1, 16000, 2, "NONE"):
+            raise ValueError("Expected 16 kHz mono PCM16 WAV")
+        count = wav.getnframes()
+        frames = wav.readframes(count)
+    if not count or len(frames) != count * 2:
+        raise ValueError("Empty or truncated WAV")
+    return np.frombuffer(frames, dtype="<i2").astype(np.float32) / np.float32(32768.0)
+
+
+def _asr_summary(payload, out_dir):
+    if not payload.get("ok"):
+        return payload
+    return {
+        "ok": True, "language": payload["language"],
+        "transcript_txt": str((out_dir / "transcript.txt").resolve()),
+        "transcript_json": str((out_dir / "transcript.json").resolve()),
+        "lines": [f"[{s['start']:06.2f}s->{s['end']:06.2f}s] {s['text']}" for s in payload["segments"]],
+    }
+
+
 def run_asr_core(video_path, out_dir, model_name="small", lang_opt="auto", device="cpu", compute_type="int8", existing_wav=None):
     try:
         from faster_whisper import WhisperModel
-    except ImportError:
-        return {"ok": False, "error": "faster-whisper not installed; install via `pip install faster-whisper`"}
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if existing_wav and Path(existing_wav).is_file():
+            try:
+                audio = _load_wav_float32_16k(existing_wav)
+            except (ValueError, wave.Error, EOFError):
+                # Never transcode in place, even if the input is out_dir/audio.wav.
+                with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+                    normalized = Path(tmp) / "mono.wav"
+                    if not extract_audio_wav(existing_wav, normalized):
+                        raise ValueError("Cannot convert existing WAV to 16 kHz mono PCM16")
+                    audio = _load_wav_float32_16k(normalized)
+        else:
+            wav = out_dir / "audio.wav"
+            if Path(video_path).resolve() == wav.resolve():
+                wav = out_dir / "asr_mono.wav"
+            if not extract_audio_wav(video_path, wav):
+                raise ValueError("Audio extraction failed. Check the audio stream and ffmpeg.")
+            audio = _load_wav_float32_16k(wav)
+        model = WhisperModel(model_name, device=device, compute_type=compute_type)
+        lang = None if lang_opt in (None, "", "auto") else lang_opt
+        segments, info = model.transcribe(audio, language=lang, word_timestamps=True, vad_filter=True)
+        # Decoding is lazy. Catch errors during iteration and file export as well.
+        return _save_transcript(video_path, out_dir, segments, info)
+    except Exception as exc:
+        return {"ok": False, "error": f"ASR {type(exc).__name__}: {str(exc)[:400]}"}
 
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    wav = Path(existing_wav) if existing_wav and Path(existing_wav).is_file() else (out_dir / "audio.wav")
-    if not wav.is_file() and not extract_audio_wav(video_path, wav):
-        return {"ok": False, "error": "Failed to extract audio stream (video may have no audio or ffmpeg missing)"}
 
-    model = WhisperModel(model_name, device=device, compute_type=compute_type)
-    lang = None if lang_opt in (None, "", "auto") else lang_opt
-    segments, info = model.transcribe(str(wav), language=lang, word_timestamps=True, vad_filter=True)
-
+def _save_transcript(video_path, out_dir, segments, info):
     seg_list = []
     lines = []
     for seg in segments:
@@ -659,9 +706,152 @@ def cmd_asr(args):
         device=args.device,
         compute_type=args.compute_type,
     )
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    print(json.dumps(_asr_summary(payload, args.out), ensure_ascii=False, separators=(",", ":")))
     if not payload.get("ok", True):
         sys.exit(2)
+
+
+def _blend_jobs(args):
+    """Match by stem, rejecting ambiguous pairs and writes to either input."""
+    single = (args.orig, args.edit, args.out)
+    batch = (args.orig_dir, args.edit_dir, args.out_dir)
+    if all(single) and not any(batch):
+        if args.out.suffix.lower() != ".png":
+            raise ValueError("--out must be a lossless .png")
+        jobs = [single]
+    elif all(batch) and not any(single):
+        def index(folder):
+            files = {}
+            for path in sorted(folder.iterdir()):
+                if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+                    if path.stem in files:
+                        raise ValueError(f"Duplicate stem: {path.stem}")
+                    files[path.stem] = path
+            return files
+
+        originals, edits = index(args.orig_dir), index(args.edit_dir)
+        if not edits:
+            raise ValueError("No edits found")
+        missing = edits.keys() - originals.keys()
+        if missing:
+            raise ValueError("Missing originals: " + ", ".join(sorted(missing)[:10]))
+        if args.out_dir.resolve() in {args.orig_dir.resolve(), args.edit_dir.resolve()}:
+            raise ValueError("Use a separate output directory")
+        jobs = [(originals[k], v, args.out_dir / (k + ".png")) for k, v in edits.items()]
+    else:
+        raise ValueError("Use --orig/--edit/--out or --orig-dir/--edit-dir/--out-dir")
+    for src, edit, dest in jobs:
+        if dest.resolve() in {src.resolve(), edit.resolve()}:
+            raise ValueError("Output cannot overwrite the original or edit")
+    return jobs
+
+
+def _protect_mask(size, spec, rows, ratio):
+    from PIL import Image, ImageDraw
+
+    w, h = size
+    if not isinstance(spec, dict) or set(spec) - {"units", "rects", "polygons"}:
+        raise ValueError("Each zone accepts only units, rects and polygons")
+    units = spec.get("units", "auto")
+    if units not in ("auto", "pixels", "normalized"):
+        raise ValueError("units must be auto, pixels or normalized")
+
+    def coords(values):
+        if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
+            raise ValueError("Coordinates must be finite numbers")
+        normalized = units == "normalized" or (units == "auto" and all(0 <= v <= 1 for v in values))
+        points = []
+        for i, value in enumerate(values):
+            limit = (w, h)[i % 2]
+            if not 0 <= value <= (1 if normalized else limit):
+                raise ValueError("Zone outside original image")
+            points.append(round(value * limit if normalized else value))
+        return points
+
+    mask = Image.new("L", size, 0)
+    draw = ImageDraw.Draw(mask)
+    if ratio is not None:
+        if not 0 < ratio <= 1:
+            raise ValueError("--bottom-ratio must be in (0, 1]")
+        rows = max(1, round(ratio * h))
+    if rows is not None:
+        if not 1 <= rows <= h:
+            raise ValueError("--bottom-rows must be within image height")
+        draw.rectangle((0, h - rows, w - 1, h - 1), fill=255)
+    for rect in spec.get("rects", []):
+        x0, y0, x1, y1 = coords(rect)
+        if x1 <= x0 or y1 <= y0:
+            raise ValueError("Rectangle must have positive area")
+        draw.rectangle((x0, y0, x1 - 1, y1 - 1), fill=255)
+    for poly in spec.get("polygons", []):
+        if len(poly) < 3 or any(len(p) != 2 for p in poly):
+            raise ValueError("A polygon requires at least three [x,y] points")
+        xy = coords([value for point in poly for value in point])
+        pts = [(min(x, w - 1), min(y, h - 1)) for x, y in zip(xy[::2], xy[1::2])]
+        area2 = sum(x * v - u * y for (x, y), (u, v) in zip(pts, pts[1:] + pts[:1]))
+        if not area2:
+            raise ValueError("Degenerate polygon")
+        draw.polygon(pts, fill=255)
+    if mask.getbbox() is None:
+        raise ValueError("Empty protection mask. Supply bottom rows, ratio or a matching zone.")
+    return mask
+
+
+def _protect_one(src, edit, dest, spec, args):
+    import numpy as np
+    from PIL import Image, ImageFilter, ImageOps
+
+    with Image.open(src) as im:
+        original = im.convert("RGB")
+    with Image.open(edit) as im:
+        edit_size = im.size
+        layer = ImageOps.fit(im.convert("RGB"), original.size, method=Image.Resampling.LANCZOS)
+    mask = _protect_mask(original.size, spec, args.bottom_rows, args.bottom_ratio)
+    alpha = mask
+    if args.feather:
+        # Feather only outside the mask. Paste the binary core back before blending.
+        alpha = mask.filter(ImageFilter.GaussianBlur(args.feather / 3))
+        alpha = alpha.point([min(255, i * 2) for i in range(256)])
+        alpha.paste(255, mask=mask)
+    result = Image.composite(original, layer, alpha)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as temp:
+        staged = Path(temp) / "result.png"
+        result.save(staged, format="PNG")
+        with Image.open(staged) as check:
+            exact = np.all(np.asarray(check) == np.asarray(original), axis=2)
+            core = exact[np.asarray(mask) > 0]
+            ok = check.size == original.size and bool(core.all())
+            summary = dict(name=dest.name, orig_size=original.size, edit_size=edit_size,
+                           out_size=check.size, core_exact_pct=100 * float(core.mean()),
+                           whole_exact_pct=round(100 * float(exact.mean()), 4), ok=ok)
+        if ok:
+            staged.replace(dest)
+    return summary
+
+
+def cmd_protect_blend(args):
+    try:
+        if args.feather < 0:
+            raise ValueError("--feather must be non-negative")
+        jobs = _blend_jobs(args)
+        zones = json.loads(args.zones.read_text(encoding="utf-8-sig")) if args.zones else {}
+        if not isinstance(zones, dict):
+            raise ValueError("zones.json must be keyed by image stem")
+        results = []
+        for src, edit, dest in jobs:
+            spec = zones.get(src.stem, zones.get(edit.stem, zones.get(dest.stem, {})))
+            try:
+                results.append(_protect_one(src, edit, dest, spec, args))
+            except (OSError, TypeError, ValueError, OverflowError) as exc:
+                results.append({"name": dest.name, "ok": False, "error": str(exc)[:240]})
+    except (OSError, ValueError) as exc:
+        results = [{"ok": False, "error": str(exc)[:240]}]
+    print(json.dumps(results, ensure_ascii=False, separators=(",", ":")))
+    if not all(r["ok"] for r in results):
+        sys.exit(2)
+
+
 
 
 def _crop_rel(img, crop_box):
@@ -948,6 +1138,17 @@ def main():
     p_ext.add_argument("--sheet-tile-width", type=int, default=360)
     p_ext.add_argument("--no-sheet", action="store_true", help="Skip generating the isolated review contact sheet")
     p_ext.set_defaults(func=cmd_extract)
+
+    blend = sub.add_parser("protect-blend", help="Restore original product pixels and save verified RGB PNGs")
+    for flag in ("orig", "edit", "out", "orig-dir", "edit-dir", "out-dir"):
+        blend.add_argument("--" + flag, type=Path)
+    bottom = blend.add_mutually_exclusive_group()
+    bottom.add_argument("--bottom-rows", type=int, help="Exact bottom rows on the original pixel grid")
+    bottom.add_argument("--bottom-ratio", type=float, help="Bottom fraction in (0,1]")
+    blend.add_argument("--zones", type=Path, help="JSON keyed by stem with rects, polygons and optional units")
+    blend.add_argument("--feather", type=int, default=12, help="Outer feather width in pixels (0 for hard edge)")
+    blend.set_defaults(func=cmd_protect_blend)
+
 
     p_grid = sub.add_parser("grid", help="Build 1-turn QA contact sheet (single dir or side-by-side orig vs edit + optional product crop)")
     p_grid.add_argument("--edit-dir", type=Path, required=True)

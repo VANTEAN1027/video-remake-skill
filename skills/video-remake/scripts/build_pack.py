@@ -32,10 +32,20 @@ def platform_max_images(platform, mode_str=""):
     return PLATFORM_MAX_IMAGES[platform]
 STAMP_RAW = re.compile(r"(?<![\d.])(\d+\.\d{2,})\s*(?:s\b|秒)", re.I)
 DURATION_PREFIX = re.compile(
-    r"(?:停顿|持续|保持|耗时|大约|约|历时|等待|每隔|for|lasts?|lasting|about|around|within|over|hold(?:\s+for)?|pause(?:\s+for)?)\s*$",
-    re.I,
+    r"(?:停顿|持续|保持|耗时|大约|约|历时|等待|每隔|生成|一条|一段|共计?|总?时长|全片|整段|本段|长达约?|约为"
+    r"|(?:^|[\s，。；、：])(?:前|后)|\b(?:for|lasts?|lasting|about|around|within|over|hold(?:\s+for)?"
+    r"|pause(?:\s+for)?|an?|total|length|duration))\s*(?:为|是|of|[:：=])?\s*$", re.I,
 )
-DURATION_SUFFIX = re.compile(r"^(?:后|钟后|内|左右|之久|钟|\s+(?:later|long|duration)\b)", re.I)
+DURATION_SUFFIX = re.compile(
+    r"^\s*(?:后|钟后|内|左右|之久|钟|长度|长|音轨|音频|视频|的(?:视频|片段|镜头|音频|音轨|画面)"
+    r"|(?:later|long|duration)\b|-\s*second\b|seconds?\s+(?:long|video|clip|audio)\b)", re.I,
+)
+# Scope the header exception to its duration, never drop an entire first sentence.
+HEADER_DURATION = re.compile(
+    r"^\s*(?:(?:以图片1至图片\d+的顺序作为关键帧，)?(?:实拍一条|生成|制作一段|总时长为?)"
+    r"|(?:capture|create|generate)\s+an?)\s*(?P<duration>\d+\.\d{2,})\s*(?:秒|s\b)", re.I,
+)
+EVENT_PREFIX = re.compile(r"(?:\bat|在|到|至|第)\s*$", re.I)
 TAG = re.compile(r"@[A-Z]\d{2}(?!\d)")
 EXT = {".png", ".jpg", ".jpeg", ".webp"}
 
@@ -59,11 +69,19 @@ def an_or_a(num_str):
 def extract_timestamps(txt):
     """Return list of (match, float_sec) for timeline timestamps, ignoring prose durations."""
     out = []
+    header = HEADER_DURATION.match(txt)
     for m in STAMP_RAW.finditer(txt):
-        prefix = txt[max(0, m.start() - 18):m.start()]
-        suffix = txt[m.end():m.end() + 18]
-        if DURATION_PREFIX.search(prefix) or DURATION_SUFFIX.search(suffix):
+        if header and m.start(1) == header.start("duration"):
             continue
+        prefix = txt[max(0, m.start() - 48):m.start()]
+        suffix = txt[m.end():m.end() + 40]
+        # A comma (including 、) or 的 alone can also separate a real event.
+        # Treat these as duration syntax only next to a duration cue or format.
+        if not EVENT_PREFIX.search(prefix):
+            if DURATION_PREFIX.search(prefix) or DURATION_SUFFIX.match(suffix):
+                continue
+            if re.match(r"^\s*[的、]\s*\d+:\d+", suffix):
+                continue
         out.append((m, float(m.group(1))))
     return out
 
