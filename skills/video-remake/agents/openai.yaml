@@ -1,0 +1,4 @@
+interface:
+  display_name: "TikTok 短视频拆解与 1:1 复刻"
+  short_description: "按原片真实时间轴拆解画面、口播与节奏，锁定产品原帧锚点，生成 Flow Omni 1.2 与 Seedance 双语提示词"
+  default_prompt: "用 $video-remake 按原片真实时间轴拆解画面、口播文案、脚本与节奏，以原片产品关键帧为核心锚点（每段至少 6 图），交付图片目录和逐时绑定的 Flow Omni 1.2、Seedance 双语提示词。"

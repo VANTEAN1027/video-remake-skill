@@ -1,0 +1,180 @@
+# 视频精密测量与精简交付说明
+
+所有脚本均位于本技能 `scripts/` 目录下，支持在**任意项目工作目录**通过完整脚本路径调用（将 `<SKILL_DIR>` 替换为 `SKILL.md` 所在目录，不向技能目录写入项目文件）。Python 3.9+ 即可运行。
+
+## 零、团队工程导出标准（当前项目文件夹 + 日期产品自动编号）
+
+为配合“每复刻一条新视频重开一个对话”的团队作业规范，所有落盘工程文件统一按以下标准导出（仅当用户当次明确指定其他路径/名称时才覆盖）：
+
+- **保存位置**：直接保存在**当前项目文件夹（当前工作区根目录）**下，1 条视频对应 1 个独立工程目录，严禁在工作区根目录平铺多个 `*_work` / `*_交付` 散落目录。
+- **命名规则**：**`MMDD-复刻<产品名>-NN`**（4 位本地月日 + `复刻<简短产品名>` + 2 位自动递增序号），例如：
+  - 当天第 1 条彩带视频：`1216-复刻彩带-01`
+  - 重开新对话做当天第 2 条彩带视频：`1216-复刻彩带-02`（脚本自动扫描当前项目目录顺延，绝不撞名覆盖）
+  - 当天第 1 条按压瓶视频：`1216-复刻按压瓶-01`
+  - 产品名自带“复刻”前缀时自动去重，不拼成 `复刻复刻彩带`；自动清理路径非法字符。
+- **工程内部清晰三区结构**：
+  ```text
+  当前项目文件夹/
+  └── 1216-复刻彩带-01/
+      ├── 拆解分析报告.md       # 给团队直看：视频类型、核心表达、爆点、口播1:1中英对照、原片字幕清单
+      ├── 交付/                # 纯净投产包（员工直接上传 Flow / Seedance，零中间杂物）
+      │   ├── A/               # A01.png … A06.png（无损 PNG、无水印）
+      │   ├── B/               # B01.png … B06.png
+      │   └── 提示词.txt        # UTF-8 双平台双语提示词（含 Seedance 上传顺序对照行）
+      └── _work/               # AI 工作台与返工底稿（平时无需打开，成片验收后可随时整删）
+          ├── prep/            # overview.jpg、prep.json、audio.wav、transcript.txt
+          ├── zoom/            # 局部放大条（最多 1–2 张，按需）
+          ├── frames_A/        # 原片无损抽帧（审片拼图 A_extract_sheet.jpg 放 _work/ 下）
+          ├── edited_A/        # 局部换人换景改图与左原右改验收板（qa_edit_A.jpg）
+          ├── plan.json        # 驱动 build_pack.py 的单源事件清单
+          └── storyboard.json  # 可选缓存：默认不写，仅明确要求复用/多版本换头测试时生成
+  ```
+- **同一工程返工改词**：复用原工程目录下的 `_work/plan.json` 并将输出仍指向原工程的 `交付/` 加 `--overwrite` 原地原子刷新，不伤 `拆解分析报告.md` 与 `_work/`，也不新建 `-02` 目录。
+
+### `拆解分析报告.md` 精简标准模板（固定 4 项，零废话）
+
+分析阶段同步落盘至 `<工程目录>/拆解分析报告.md`（约 600–1,200 字，复用拆解阶段已有结论，不额外增耗读图与推理 Token，不在报告内重复粘贴完整分镜提示词）：
+
+```markdown
+# <产品名> 视频拆解分析报告
+
+## 1. 视频类型与核心表达
+- **视频类型**：（如：痛点演示 / 视觉奇观钩子 / 开箱实测 / 对比测评 / UGC 场景种草）
+- **核心表达重点**：1–3 句讲清核心卖点、受众痛点与说服路径
+- **节奏概况**：总时长、分镜/切镜密度、变速特征（如有）
+
+## 2. 爆点拆解
+- **前 3 秒钩子**：具体画面、动作反差或提问如何截停划走
+- **核心爆点**（3–5 条具体抓手，结合实测时刻写清视觉冲击/情绪共鸣/实证效果/节奏反差，不写空泛套话）
+
+## 3. 口播文案 1:1 抓取与中文对照
+（有口播按时间段逐句 1:1 还原原文与准确地道中文译文，注明画内/画外与语气；无口播直接写“本片无口播，仅保留环境音/交互音效/BGM”）
+| 时间段 | 说话人 | 原声口播（1:1 原文） | 中文对照 |
+| :--- | :--- | :--- | :--- |
+
+## 4. 视频画面字幕与贴字清单（供后期压字参考）
+（按时间段列出原片屏幕字幕、标题花字、贴纸文字及中文含义；生视频阶段一律剥离，留待后期压制；无字幕注明“无屏幕字幕”）
+| 时间段 | 位置/形式 | 原片字幕文字 | 中文对照 |
+| :--- | :--- | :--- | :--- |
+```
+
+## 一、上游精密测量与无损取帧（`scripts/probe_video.py`）
+
+无论当前模型能否原生直看视频，均推荐用 `probe_video.py` 锁定精确帧号、PTS、硬切点与无损原帧（自动优先使用本机 `PyAV` / `ffmpeg` / `imageio-ffmpeg` / `Pillow`，可选用 `faster-whisper` 做本地口播转写）：
+
+```bash
+# 1. 一键建工程并前置实测（强烈推荐首选：自动在当前项目文件夹分配 MMDD-复刻<产品名>-NN，并一步出齐元数据/硬切/overview.jpg/audio.wav，有口播加 --asr）
+python "<SKILL_DIR>/scripts/probe_video.py" prep "原片.mp4" --product "彩带" --asr
+# 返回 JSON 中直接给出 project_dir（如 1216-复刻彩带-01）、work_dir（.../_work）与 delivery_dir（.../交付）
+# 若跳过 prep（如已有截帧仅整理工程），可单独申请编号目录：
+python "<SKILL_DIR>/scripts/probe_video.py" init --product "彩带"
+# 仍兼容手动指定路径：prep "原片.mp4" --out "自定义目录/prep" --asr，及独立子命令 info / survey / asr
+
+# 2. 局部逐帧/高频放大（精确定位切镜、接触、发力瞬间，整片最多 1–2 张）
+python "<SKILL_DIR>/scripts/probe_video.py" zoom "原片.mp4" --start 3.80 --end 5.20 --fps 8 --out "1216-复刻彩带-01/_work/zoom"
+
+# 3. 无损导出交付级全幅 PNG 关键帧（自动转正、零水印），同步在交付目录外生成高清审片拼图 A_extract_sheet.jpg
+python "<SKILL_DIR>/scripts/probe_video.py" extract "原片.mp4" --times 0.00,1.20,2.05,3.30,4.00,5.80 --prefix A --out "1216-复刻彩带-01/_work/frames_A"
+# 也支持按精确整数帧号导出：--frames 0,72,123,198,240,348
+
+# 4. 局部换人换景验收拼图：1 张图完成 6–10 帧左原右改对照 + 分辨率/比例漂移自动检测（疑点帧可加 --crop 放大或直读原图）
+python "<SKILL_DIR>/scripts/probe_video.py" grid --orig-dir "1216-复刻彩带-01/_work/frames_A" --edit-dir "1216-复刻彩带-01/_work/edited_A" --out "1216-复刻彩带-01/_work/qa_edit_A.jpg"
+# 局部放大产品保护区（相对坐标 x,y,w,h）：--crop 0.2,0.3,0.6,0.5
+
+# 5. 可选成片验收：生成原片 vs 复刻片段左右同步分屏视频与 6 节点对比拼图
+python "<SKILL_DIR>/scripts/probe_video.py" compare "原片.mp4" "复刻A段.mp4" --start 0 --end 6 --out "1216-复刻彩带-01/_work/qa_A"
+```
+
+- `overview.jpg`、`zoom`、`<前缀>_extract_sheet.jpg` 与 `grid` 对照板均仅用于分析验收，自动隔离存放，**严禁放入最终交付图片目录**。
+- `extract` 输出的 `extracted.json` 会记录每张 PNG 的实际解码 `pts` 与 `frame_index`，以此实测值回填事件表，切勿手动凑整。
+- **零降质省 Token 纪律**：每条新视频优先用 `prep` 一轮拿到全套实测数据；多帧核验先看高清拼图再对高风险/疑点单帧直读无损 PNG；一条视频建议独立新会话处理，同款爆款换多套人设/场景时直接复用 `storyboard.json`。
+
+## 一·5、按需缓存：轻量 `storyboard.json`（默认不写，仅复用/多版本测试时生成）
+
+**默认一次性复刻任务不落盘 `storyboard.json`**（节省输出 Token）。仅当用户在对话中明确说明要**重复复用同一拆解、做多套人物/场景版本、或做前 3 秒换头测试**时，才在 `<工程目录>/_work/` 保存一份精简 `storyboard.json`（键名带 `~` 表示推断，不带 `~` 表示实测可见），避免后续重复拆片：
+
+```json
+{
+  "source": { "file": "原片.mp4", "width": 1080, "height": 1920, "fps": 60.0, "frame_count": 722, "duration": 12.0333 },
+  "overall": {
+    "hook_0_3s": "0–3秒视觉/痛点钩子与留存机制",
+    "script_structure": "钩子 → 痛点 → 演示证据 → 结尾收束",
+    "pacing_and_speed": "各镜时长与原片变速曲线（如 S3 1.0x→0.35x）",
+    "voiceover_style~": "原声语气、语速与停顿特征",
+    "overlays_to_strip": ["顶部白色描边字幕", "底部贴纸", "右上角平台水印"]
+  },
+  "shots": [{
+    "id": "S01",
+    "frames": [0, 90],
+    "time": [0.0, 1.5],
+    "speed": "1.0x",
+    "shot_camera": "近景平视，手持微晃固定",
+    "lighting_color": "自然午后户外日光，真实通透",
+    "subject_action": "动作与物理交互链（A → B → C）",
+    "product_state": "产品外观、固定端、运动端与关键卖点状态",
+    "voiceover": { "speaker": "女主", "in_frame": true, "line": "原句或待替台词" },
+    "asset_action": "keep_original_frame | local_edit_person_scene"
+  }]
+}
+```
+
+- `frames` 使用左闭右开整数帧区间 `[start_frame, end_frame)`，相邻镜头严格无缝，合计等于原片总帧数。
+- `asset_action` 标明每镜是直接保留原片无损产品帧（`keep_original_frame`，如无正脸特写），还是保护产品区做局部换人换景（`local_edit_person_scene`）。
+
+## 二、下游校验与精简交付（`scripts/build_pack.py`）
+
+只要文字时直接在聊天按段与平台分块输出，无需跑打包脚本。完整交付时用一份 UTF-8 JSON 事件表驱动：脚本自动计算段内相对时码、校验平台图片数与跨段无缝连续、检查段内帧去重，并生成每段图片目录和一份 UTF-8 `提示词.txt`（零第三方依赖）。
+
+```json
+{
+  "title": "按压瓶实拍复刻",
+  "aspect": "9:16",
+  "platforms": { "Flow": "Ingredients (Omni 1.2)", "Seedance": "全能参考" },
+  "segments": [{
+    "source": [6, 14],
+    "intro": [
+      "自然日光窗边桌面手持实拍特写，浅景深，真实皮肤与玻璃材质纹理。",
+      "Handheld live-action close-up on a sunlit wooden tabletop with soft window light from the left, shallow depth of field, and authentic skin and glass textures."
+    ],
+    "events": [
+      [6,    "起镜",     null,    "瓶身直立于桌面，手从画面右侧自然入画。", "The bottle stands upright on the table as a hand enters naturally from the right."],
+      [7.2,  "指尖接触", "1.png", "以 {tag} 锁定瓶身比例与食指落点，指尖轻搭泵头。", "Match {tag} for bottle proportions and fingertip placement as the index finger rests on the pump."],
+      [8,    "开始下压", "2.png", "平滑过渡到 {tag} 的下压行程，泵头沿瓶轴竖直下移，瓶底贴桌不动。", "Transition smoothly to {tag} as the pump presses straight down along the axis while the base stays planted."],
+      [9.3,  "出液",     "3.png", "对齐 {tag} 的出液状态，乳液从左侧喷嘴连续流出。", "Match {tag} as lotion flows smoothly out of the left nozzle."],
+      [10,   "落点",     "4.png", "对齐 {tag} 的落点位置，乳液稳稳落在左手掌心。", "Match {tag} as the lotion lands cleanly in the open left palm."],
+      [11.1, "松手",     "5.png", "对齐 {tag} 的松手姿态，食指抬离泵头。", "Match {tag} as the index finger lifts off the pump."],
+      [13.8, "复位",     "6.png", "对齐 {tag} 的终态，泵头自然弹回原位。", "Match {tag} as the pump springs back to its resting height."],
+      [14,   "收尾",     null,    "左手掌心平稳停顿展示用量至段末。", "The open palm holds steady to display the lotion amount until the end."]
+    ],
+    "constraints": [
+      "瓶底全程贴桌无滑动，禁止重复按压，无屏幕字幕与水印，仅保留真实环境交互声。",
+      "Keep the bottle base planted with no sliding and no second press. Pure clean footage with no on-screen captions or watermarks, natural ambient interaction sound only."
+    ]
+  }]
+}
+```
+
+### 字段与校验规则
+- `source`：原片起止秒 `[S, E]`。`events` 每行依次为 `[原片绝对秒数, 动作短名, 图片路径或null, 中文画面句, 英文画面句]`。按实测顺序覆盖首尾，切镜与无图过渡用 `null`。
+- **自然锚定与平台原生 `@` 输出**：在 `zh`/`en` 中写 `{tag}` 占位符时，脚本会自动按各平台官方原生语法渲染，使句式自然且精准表达该图职责（未写 `{tag}` 时自动前缀插入；中英文句内勿手写重复开头时码或 `@`）：
+  - **Google Flow（Omni 1.2）**：固定输出项目内图片文件名（`@A01`、`@A02`…第二段 `@B01`、`@B02`…），直接匹配 Flow 官方 `@<素材名>` 机制。
+  - **即梦 / 火山方舟 Seedance**：默认 `"seed_style": "index"`（匹配官方按上传顺序序号识别机制），每段中文主稿输出 `@图片1`…`@图片N`、英文对照输出 `@Image 1`…`@Image N`（第二段自动从 1 重新计数），并在首句自动前置官方关键帧对齐句式「以图片1至图片N的顺序作为关键帧」，同时在每段 Seedance 提示词上方自动输出一行 **`Seedance 上传顺序对照：@图片1=B01.png  @图片2=B02.png ...`**，彻底消除多段上传混淆。仅当对接特殊自定义前端需文件名时，才在顶层显式设 `"seed_style": "name"`。
+- `intro` 与 `constraints` 为 `[中, 英]`，可用 `FlowIntro`、`SeedanceIntro`、`FlowEnd`、`SeedanceEnd` 按平台单独覆盖。
+- **张数与连续性**：强制校验每段至少 6 张图（确有例外用段内 `exception` 说明）；同时校验平台上限——Flow Omni 1.2 上限 10 张，Seedance 默认按兼容基线校验上限 9 张（若 `platforms.Seedance` 明确标明 `2.5-flash` 自动放宽至 10 张、标明 `2.5` 自动放宽至 30 张）。跨段连续共用边界原帧时，下一段设 `"join": true`（仅允许第 2 段及之后，且与上段尾图哈希一致）。非连续跳段时设 `"discontinuous": true`。
+- **生成前机械审片闸门（内置）**：运行 `build_pack.py` 时会自动执行 5 项轻量机械质检并打印 `[LINT]` 报告（不阻断合法例外；加 `--strict-lint` 可在发现任何隐患时强制报错拦截，加 `--no-lint` 可静默跳过）：
+  1. **提示词内部自相矛盾闸**（如段尾禁文字/招牌却在正文要求亮灯招牌、或禁闭口又写说话）
+  2. **后期包装词 & Flow 敏感词泄漏闸**（自动排除否定句，精准拦下非禁令句里误混入的花字/贴字/水印，以及 Flow 英文稿里的 `shoot`/`whip`/`erupt`/`explode`/`fireworks`/`TikTok`）
+  3. **跨段台词复读闸**（可在段落 JSON 填可选 `"voiceover"` 字符串，或自动扫描引号台词，拦截相邻段 ≥6 字首尾重叠或同句重复分配）
+  4. **多人 / 左右对比 / 物品递接防漏提醒**（检测到对应场景时检查是否写明了人数上限、左右手分工、松手撤离）
+  5. **6+ 图同物唯一数量提醒**（提醒在多图锚定中写明“同一件产品、全程仅 1 件”防复制）
+- **运行命令**：
+  ```bash
+  # 方式 1（标准全流程）：直接输出到本次工程目录的 交付/ 子目录
+  python "<SKILL_DIR>/scripts/build_pack.py" "1216-复刻彩带-01/_work/plan.json" "1216-复刻彩带-01/交付"
+  # 方式 2（直接打包/未先跑 prep）：自动在当前项目目录分配 MMDD-复刻<产品名>-NN/交付（也可在 plan.json 顶层填 "product" 字段）
+  python "<SKILL_DIR>/scripts/build_pack.py" "plan.json" --product "彩带"
+  # 同工程改词重跑原地刷新交付目录（不新建编号）：加 --overwrite
+  # 开启严格审片拦截（任一 [LINT] 项未修直接报错退出）：加 --strict-lint
+  # 仅当用户明确要求时：加 --html 输出离线复制页，或加 --zip 额外打包
+  ```
+- 脚本只做结构、去重、平台上限与时码校验，不能替代肉眼核对图内动作与产品保护区。不要把清单 JSON、联系表、候选废帧或脚本放入 `交付/` 目录。
