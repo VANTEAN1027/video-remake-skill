@@ -9,7 +9,7 @@ try {
 $Repo = if ($env:VIDEO_REMAKE_REPO) { $env:VIDEO_REMAKE_REPO } else { "VANTEAN1027/video-remake-skill" }
 $Branch = if ($env:VIDEO_REMAKE_BRANCH) { $env:VIDEO_REMAKE_BRANCH } else { "main" }
 $SkipDeps = ($env:VIDEO_REMAKE_SKIP_DEPS -eq "1")
-$InstallAsr = ($env:VIDEO_REMAKE_ASR -eq "1")
+$SkipAsr = ($env:VIDEO_REMAKE_SKIP_ASR -eq "1")
 
 Write-Host "=== video-remake Skill Installer / Updater (Windows) ===" -ForegroundColor Cyan
 Write-Host "Source: https://github.com/$Repo (branch: $Branch)"
@@ -82,7 +82,7 @@ try {
     if ($SkipDeps) {
         Write-Host "[3/3] Skipping Python dependency check (VIDEO_REMAKE_SKIP_DEPS=1)."
     } else {
-        Write-Host "[3/3] Checking Python runtime and local video tools (av, Pillow, imageio-ffmpeg)..."
+        Write-Host "[3/3] Checking Python runtime and local video/ASR tools (av, Pillow, imageio-ffmpeg, faster-whisper)..."
         $PyCmd = $null
         $PyPrefix = @()
         foreach ($Cand in @(
@@ -108,37 +108,51 @@ try {
             Write-Host "[WARN] Python 3.9+ not found on PATH." -ForegroundColor Yellow
             Write-Host "       Skill files are installed, but probe_video.py / build_pack.py need Python 3.9+."
             Write-Host "       Install Python with: winget install -e --id Python.Python.3.12"
-            Write-Host "       Then re-run this installer to auto-install av, Pillow, and imageio-ffmpeg."
+            Write-Host "       Then re-run this installer to auto-install av, Pillow, imageio-ffmpeg, and faster-whisper."
         } else {
-            $ImportCheck = $PyPrefix + @("-c", "import av, PIL, imageio_ffmpeg")
-            & $PyCmd @ImportCheck 2>$null
+            $CoreCheck = $PyPrefix + @("-c", "import av, PIL, imageio_ffmpeg")
+            & $PyCmd @CoreCheck 2>$null
             if ($LASTEXITCODE -eq 0) {
-                Write-Host "[OK] Python dependencies already installed (av, Pillow, imageio-ffmpeg)." -ForegroundColor Green
+                Write-Host "[OK] Core video tools ready (av, Pillow, imageio-ffmpeg)." -ForegroundColor Green
             } else {
                 Write-Host "     Installing av, pillow, imageio-ffmpeg via pip..."
                 $PipArgs = $PyPrefix + @("-m", "pip", "install", "--upgrade", "av", "pillow", "imageio-ffmpeg")
                 & $PyCmd @PipArgs
                 if ($LASTEXITCODE -ne 0) {
-                    Write-Host "     Retrying with --user..."
+                    Write-Host "     Retrying core tools with --user..."
                     $PipUserArgs = $PyPrefix + @("-m", "pip", "install", "--user", "--upgrade", "av", "pillow", "imageio-ffmpeg")
                     & $PyCmd @PipUserArgs
                 }
-                & $PyCmd @ImportCheck 2>$null
+                & $PyCmd @CoreCheck 2>$null
                 if ($LASTEXITCODE -eq 0) {
-                    Write-Host "[OK] Python dependencies installed successfully." -ForegroundColor Green
+                    Write-Host "[OK] Core video tools installed successfully." -ForegroundColor Green
                 } else {
-                    Write-Host "[WARN] Some Python dependencies failed to install automatically." -ForegroundColor Yellow
+                    Write-Host "[WARN] Some core Python dependencies failed to install automatically." -ForegroundColor Yellow
                     Write-Host "       Please run manually: python -m pip install av pillow imageio-ffmpeg"
                 }
             }
 
-            if ($InstallAsr) {
+            if (-not $SkipAsr) {
                 $AsrCheck = $PyPrefix + @("-c", "import faster_whisper")
                 & $PyCmd @AsrCheck 2>$null
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Host "     Installing optional local ASR (faster-whisper)..."
+                if ($LASTEXITCODE -eq 0) {
+                    Write-Host "[OK] Local voiceover ASR ready (faster-whisper)." -ForegroundColor Green
+                } else {
+                    Write-Host "     Installing local voiceover ASR (faster-whisper) via pip..."
                     $PipAsr = $PyPrefix + @("-m", "pip", "install", "--upgrade", "faster-whisper")
                     & $PyCmd @PipAsr
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Host "     Retrying faster-whisper with --user..."
+                        $PipAsrUser = $PyPrefix + @("-m", "pip", "install", "--user", "--upgrade", "faster-whisper")
+                        & $PyCmd @PipAsrUser
+                    }
+                    & $PyCmd @AsrCheck 2>$null
+                    if ($LASTEXITCODE -eq 0) {
+                        Write-Host "[OK] Local voiceover ASR installed successfully (faster-whisper)." -ForegroundColor Green
+                    } else {
+                        Write-Host "[WARN] faster-whisper failed to install automatically (core skill still works)." -ForegroundColor Yellow
+                        Write-Host "       Please run manually: python -m pip install faster-whisper"
+                    }
                 }
             }
         }

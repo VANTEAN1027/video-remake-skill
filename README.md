@@ -19,10 +19,7 @@ irm https://raw.githubusercontent.com/VANTEAN1027/video-remake-skill/main/instal
 irm https://raw.githubusercontent.com/VANTEAN1027/video-remake-skill/main/install.ps1 | iex
 ```
 
-> 如需顺带安装本地口播转写（`faster-whisper`）：
-> ```powershell
-> $env:VIDEO_REMAKE_ASR="1"; irm https://raw.githubusercontent.com/VANTEAN1027/video-remake-skill/main/install.ps1 | iex
-> ```
+> 脚本会一次性自动配齐完整本地环境（`av`、`Pillow`、`imageio-ffmpeg` 及本地英文/外语口播精确听写 `faster-whisper`），全员统一标准、离线免费且更省额度。
 
 安装完成后，**重开一个新对话**：
 - 在 **Codex** 中输入 `$video-remake` 即可调用；
@@ -51,5 +48,5 @@ irm https://raw.githubusercontent.com/VANTEAN1027/video-remake-skill/main/instal
 ## 四、仓库结构
 
 - `skills/video-remake/`：完整 Skill 文件（`SKILL.md`、`references/`、`scripts/`、`assets/`、`agents/`）
-- `install.ps1`：Windows 一键安装 / 更新脚本（自动检测 `CODEX_HOME` 与反重力目录，自动配置 `av`、`Pillow`、`imageio-ffmpeg`）
+- `install.ps1`：Windows 一键安装 / 更新脚本（自动检测 `CODEX_HOME` 与反重力目录，默认一步配齐 `av`、`Pillow`、`imageio-ffmpeg` 与 `faster-whisper`）
 - `VERSION` / `CHANGELOG.md`：版本号与更新日志
