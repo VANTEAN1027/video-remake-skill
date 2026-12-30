@@ -30,6 +30,19 @@ def platform_max_images(platform, mode_str=""):
             return 30
         return 9
     return PLATFORM_MAX_IMAGES[platform]
+
+
+def expected_frame_count(dur):
+    """Deterministic keyframe target by segment duration (<=4s:3, 4-6s:5, 6-9s:6, 9-12s:8, 12-15s+:9)."""
+    if dur <= 4.0 + 1e-4:
+        return 3
+    if dur < 6.0 - 1e-4:
+        return 5
+    if dur <= 9.0 + 1e-4:
+        return 6
+    if dur <= 12.0 + 1e-4:
+        return 8
+    return 9
 STAMP_RAW = re.compile(r"(?<![\d.])(\d+\.\d{2,})\s*(?:s\b|秒)", re.I)
 DURATION_PREFIX = re.compile(
     r"(?:停顿|持续|保持|耗时|大约|约|历时|等待|每隔|生成|一条|一段|共计?|总?时长|全片|整段|本段|长达约?|约为"
@@ -271,6 +284,7 @@ def prepare(plan, base):
     for url in plan.get("sources", {}).values():
         check(url.startswith("https://"), "请使用 HTTPS 官方链接")
     files = {}
+    audit_meta = {}
     last_sha = None
     prev_end_gap = 0.0
     for i, seg in enumerate(plan["segments"]):
@@ -297,8 +311,12 @@ def prepare(plan, base):
         check(math.isfinite(dur) and dur > 0, letter + " 时长错误")
         frames = seg["frames"]
         check(1 <= len(frames) <= 99, letter + " 图片数错误")
-        if len(frames) < 6:
-            check(nonempty(seg.get("exception")), letter + " 少于 6 图需说明原因")
+        target_n = expected_frame_count(dur)
+        if len(frames) < target_n:
+            check(
+                nonempty(seg.get("exception")),
+                f"{letter} 段时长 {dur:g}s 按分档应至少 {target_n} 张图（当前 {len(frames)} 张），确需少于标准须在 exception 说明原因",
+            )
         for platform in platforms:
             cap = platform_max_images(platform, platforms[platform])
             if len(frames) > cap:
@@ -306,6 +324,14 @@ def prepare(plan, base):
                     nonempty(seg.get("exception")),
                     f"{letter} 有 {len(frames)} 张图，超出 {platform} 单段 {cap} 图上限（请精简、拆段或在 exception 说明）",
                 )
+        raw_hashes = set()
+        for cand_dir in (base / f"frames_{letter}", base / "_work" / f"frames_{letter}", base / "frames"):
+            if cand_dir.is_dir():
+                for fp in cand_dir.iterdir():
+                    if fp.is_file() and fp.suffix.lower() in EXT and fp.stat().st_size > 0:
+                        raw_hashes.add(hashlib.sha256(fp.read_bytes()).digest())
+        raw_ok_set = {Path(str(x).strip()).stem.upper() for x in (seg.get("raw_ok_frames") or []) if str(x).strip()}
+        raw_frames, unapproved_raw, edited_frames = [], [], []
         times, tags, hashes = [], [], set()
         for n, (sec, label, rel) in enumerate(frames, 1):
             t = float(sec)
@@ -316,6 +342,13 @@ def prepare(plan, base):
             check(src.is_file() and src.suffix.lower() in EXT and src.stat().st_size > 0, name + " 检查图像 " + str(src))
             sha = hashlib.sha256(src.read_bytes()).digest()
             check(sha not in hashes, name + " 段内重复帧")
+            is_raw = (sha in raw_hashes) or bool(re.fullmatch(r"frames(?:_[a-z0-9]+)?", src.parent.name, re.I))
+            if is_raw:
+                raw_frames.append(name)
+                if name.upper() not in raw_ok_set and not RAW_OK_LABEL_RE.search(label):
+                    unapproved_raw.append(name)
+            else:
+                edited_frames.append(name)
             if n == 1 and seg.get("join"):
                 check(t == 0, name + " 共用边界帧须在本段起点")
                 check(sha == last_sha, name + " 声明连续共帧，但与上段尾图不同")
@@ -327,6 +360,14 @@ def prepare(plan, base):
             dest = f"{letter}/{name}{src.suffix.lower()}"
             files[dest] = src
             frames[n - 1] = [seconds(sec), label, dest, name]
+        audit_meta[i] = {
+            "letter": letter,
+            "dur": dur,
+            "target_n": target_n,
+            "raw_frames": raw_frames,
+            "unapproved_raw": unapproved_raw,
+            "edited_frames": edited_frames,
+        }
         prev_end_gap = abs(dur - times[-1])
         for platform in platforms:
             pair = seg[platform]
@@ -337,7 +378,7 @@ def prepare(plan, base):
                 check(d and math.isclose(float(d[1]), dur, abs_tol=1e-4), letter + platform + " 提示词首句时长与本段不符")
             clocks = [validate_text(t, tags, times, dur, letter + platform + lang) for t, lang in zip(pair, LANG[platform])]
             check(len(clocks[0]) == len(clocks[1]) and all(math.isclose(a, b, abs_tol=1e-4) for a, b in zip(clocks[0], clocks[1])), letter + platform + " 主稿译稿时码不一致")
-    return files
+    return files, audit_meta
 
 
 CLAUSE_SPLIT = re.compile(r"[，,。.;；!！?？\n]+")
@@ -392,6 +433,7 @@ SEAM_CONT_RE = re.compile(
     r"\bcontinu(?:e|ing)\s+(?:the\s+)?(?:previous|last|close|prior)\b|\bcontinuing\s+from\b|\bpicks?\s+up\s+from\b)",
     re.I,
 )
+RAW_OK_LABEL_RE = re.compile(r"(?:纯品微距|纯商品微距|满屏商品|满屏产品|原帧微距|\braw_ok\b|\bmacro_keep\b)", re.I)
 QUOTE_RE = re.compile(r"[“「\"]([^”」\"]{6,})[”」\"]")
 
 
@@ -416,11 +458,13 @@ def _extract_dialogue(seg, platforms):
     return "。".join(found)
 
 
-def lint_plan(plan):
+def lint_plan(plan, audit_meta=None):
     """Run mechanical pre-flight lint checks; return list of (level, where, message)."""
     issues = []
     platforms = list(plan["platforms"])
     dialogues = []
+    audit_meta = audit_meta or {}
+    any_edited_in_plan = any(m.get("edited_frames") for m in audit_meta.values())
     for i, seg in enumerate(plan["segments"]):
         letter = chr(65 + i)
         dialogues.append((letter, _extract_dialogue(seg, platforms)))
@@ -477,9 +521,19 @@ def lint_plan(plan):
             issues.append(("TIP", f"{letter}段", "涉及身体部位前后对比但未写死左右分工（建议明确左手/右手各自职责防举错手）"))
         if HANDOVER_RE.search(merged) and not RELEASE_LOCK_RE.search(merged):
             issues.append(("TIP", f"{letter}段", "涉及物品递接但未写明谁先松手撤离（建议补写松手撤出防多手穿模）"))
-        # 5) 6+ frame single-product uniqueness reminder
-        if len(seg["frames"]) >= 6 and not UNIQUE_ITEM_RE.search(merged):
-            issues.append(("TIP", f"{letter}段", "本段含 6+ 张关键帧，建议声明「各图均为同一件/同一套产品不同时刻，全程唯一」防模型复制多余商品"))
+        # 5) Multi-frame single-product uniqueness & deterministic duration-tier cap guard
+        if len(seg["frames"]) >= 5 and not UNIQUE_ITEM_RE.search(merged):
+            issues.append(("TIP", f"{letter}段", "本段含 5+ 张关键帧，建议声明「各图均为同一件/同一套产品不同时刻，全程唯一」防模型复制多余商品"))
+        dur = float(seg["duration"])
+        target_n = expected_frame_count(dur)
+        if len(seg["frames"]) > target_n and not nonempty(seg.get("exception")):
+            issues.append((
+                "WARN",
+                f"{letter}段",
+                f"本段时长 {dur:g}s 按硬分档应锁定 {target_n} 张关键帧（当前 {len(seg['frames'])} 张偏多，会增加改图与 Token 消耗），请精简至 {target_n} 张或在 exception 说明原因",
+            ))
+        if "Seedance" in platforms and dur < 4.0 - 1e-4 and not nonempty(seg.get("exception")) and not nonempty(seg.get("note")):
+            issues.append(("TIP", f"{letter}段", f"本段时长 {dur:g}s 低于 Seedance 最低 4 秒限制（Flow 最低 3 秒），请在 note 标明平台兼容处理方式"))
         # 6) Multi-segment boundary & seam continuity guard
         if i > 0 and not seg.get("discontinuous"):
             btype = seg.get("boundary") or ("continuous" if seg.get("join") else None)
@@ -493,6 +547,17 @@ def lint_plan(plan):
                         f"{letter}段",
                         "未启用连续共帧（boundary='continuous'）但段首出现延续上段画面措辞，请改切到真实硬切帧，或改为连续共帧防断档",
                     ))
+        # 7) Zero-token SHA-256 raw-screenshot leak guard (blocks untouched original screenshots mixed into edited packs)
+        meta = audit_meta.get(i)
+        if meta and seg.get("edited") is not False:
+            is_edit_job = bool(seg.get("edited") or plan.get("edited") or any_edited_in_plan)
+            if is_edit_job and meta.get("unapproved_raw"):
+                leaked = ", ".join(meta["unapproved_raw"])
+                issues.append((
+                    "WARN",
+                    f"{letter}段",
+                    f"检测到 {leaked} 与原视频截帧字节完全一致（未改图直接混入交付包，会与同段已改图闪烁串台）；请补齐统一换人换景改图，若确为 100% 满屏纯商品微距（零旧景/旧手/旧物）请在段内 raw_ok_frames 显式登记",
+                ))
 
     # Cross-segment dialogue duplication gate
     seen_pairs = set()
@@ -576,8 +641,8 @@ def build(
     prefix="复刻",
 ):
     plan = json.loads(config.read_text(encoding="utf-8-sig"))
-    files = prepare(plan, config.parent)
-    lint_issues = lint_plan(plan) if run_lint else []
+    files, audit_meta = prepare(plan, config.parent)
+    lint_issues = lint_plan(plan, audit_meta=audit_meta) if run_lint else []
     if lint_issues:
         for lvl, where, msg in lint_issues:
             print(f"[LINT:{lvl}] {where}: {msg}", file=sys.stderr)
